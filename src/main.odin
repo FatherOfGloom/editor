@@ -1,5 +1,6 @@
 package main
 
+import "core:unicode/utf8"
 import "core:container/bit_array"
 import "core:fmt"
 import "core:c"
@@ -49,10 +50,12 @@ BG_COLOR_DEFAULT :: rl.Color { 20, 20, 20, 255 }
 FONT_FILE_PATH_DEFAULT :: "res/NotoSansTC-Regular.ttf"
 
 Editor :: struct {
-    char_queue: Buffer(u8, 16),
+    input_utf8: Buffer(u8, 16),
+    rune_packing_buf: Buffer(u8, 4),
     loaded_codepoint_bits: bit_array.Bit_Array,
     loaded_codepoints: [dynamic]rune,
     file_contents: strings.Builder,
+    cursor: u64,
     need_update_font: bool,
     visible_text: string,
     font: rl.Font,
@@ -61,43 +64,71 @@ Editor :: struct {
     bg_color: rl.Color,
 }
 
-process_pressed_codepoint :: proc(e: ^Editor, codepoint: rune) {
+editor_insert_utf8_bytes :: proc(e: ^Editor, utf8_bytes: []u8) {
+    strings.write_bytes(&e.file_contents, utf8_bytes) 
+    e.visible_text = strings.to_string(e.file_contents)
+}
+
+editor_insert_rune :: proc(e: ^Editor, r: rune) {
+    buf, n := utf8.encode_rune(r)
+    editor_insert_utf8_bytes(e, buf[:n])
+}
+
+editor_insert_string :: proc(e: ^Editor, s: string) {
+    editor_insert_utf8_bytes(e, transmute([]u8)s)
+}
+
+insert :: proc { 
+    editor_insert_utf8_bytes, 
+    editor_insert_rune,
+    editor_insert_string,
+}
+
+editor_process_pressed_codepoint :: proc(e: ^Editor, codepoint: rune) {
     if codepoint < 0 || codepoint > MAX_UNICODE do return
     if bit_array.get(&e.loaded_codepoint_bits, int(codepoint)) do return
 
+    // TODO: maybe batch load new codepoint ranges
     bit_array.set(&e.loaded_codepoint_bits, int(codepoint))
     append(&e.loaded_codepoints, codepoint)
     e.need_update_font = true
 }
 
-enqueue_chars :: proc(e: ^Editor) {
-    buffer_reset(&e.char_queue)
+editor_dequeue_pressed_chars :: proc(e: ^Editor) {
+    reset(&e.input_utf8)
 
     for {
         u32_codepoint := rl.GetCharPressed();
 
         if u32_codepoint <= 0 { break }
 
-        process_pressed_codepoint(e, u32_codepoint)
-
-        fmt.printfln("pressed codepoint '%d'", u32_codepoint)
+        editor_process_pressed_codepoint(e, u32_codepoint)
 
         utf8_size: c.int = 0
         utf8_codepoint := rl.CodepointToUTF8(u32_codepoint, &utf8_size)
 
-        fmt.printfln("input cstr: '%s'", utf8_codepoint)
+        fmt.printfln("input_utf8: '%s' codepoint: '%d' rune: '%c'", utf8_codepoint, u32_codepoint, u32_codepoint)
 
-        static_append(&e.char_queue, ..(([^]u8)(utf8_codepoint))[:utf8_size])
+        static_append(&e.input_utf8, ..(([^]u8)(utf8_codepoint))[:utf8_size])
+    }
+
+    if !is_empty(&e.input_utf8) {
+        insert(e, as_slice(&e.input_utf8))
+    }
+
+    if rl.IsKeyPressed(rl.KeyboardKey.ENTER) {
+        insert(e, '\n')
+    }
+
+    if rl.IsKeyPressed(rl.KeyboardKey.V) && rl.IsKeyDown(rl.KeyboardKey.LEFT_CONTROL) {
+        clipboard := string(rl.GetClipboardText())
+        fmt.printfln("inserting clipboard '%s'", clipboard)
+        insert(e, clipboard)
     }
 }
 
-process_input :: proc(e: ^Editor) {
-    enqueue_chars(e)
-
-    if !is_empty(&e.char_queue) {
-        strings.write_bytes(&e.file_contents, as_slice(&e.char_queue))
-        e.visible_text = strings.to_string(e.file_contents)
-    }
+editor_process_input :: #force_inline proc(e: ^Editor) {
+    editor_dequeue_pressed_chars(e)
 
     if e.need_update_font {
         editor_update_font(e)
@@ -105,15 +136,15 @@ process_input :: proc(e: ^Editor) {
     }
 }
 
-render :: proc(e: ^Editor) {
+editor_render :: #force_inline proc(e: ^Editor) {
     rl.BeginDrawing()
     rl.ClearBackground(e.bg_color)
-    // TODO: eliminate cloning
+    // TODO: eliminate cloning and rewrite DrawTextEx to stop depending on '\0' terminator
     rl.DrawTextEx(e.font, strings.clone_to_cstring(e.visible_text, context.temp_allocator), rl.Vector2{0, 0}, f32(e.font_size), 0, rl.WHITE)
     rl.EndDrawing()
 } 
 
-init :: proc(e: ^Editor) {
+editor_init :: proc(e: ^Editor) {
     bit_array.init(&e.loaded_codepoint_bits, MAX_UNICODE + 1)
     e.loaded_codepoints = make([dynamic]rune)
 
@@ -122,12 +153,13 @@ init :: proc(e: ^Editor) {
         append(&e.loaded_codepoints, rune(codepoint))
     }
 
+    // TODO: load input file
+    strings.builder_init(&e.file_contents)
+
+    e.bg_color = BG_COLOR_DEFAULT
     e.font_file_path = FONT_FILE_PATH_DEFAULT
     e.font_size = FONT_SIZE_DEFAULT
     editor_update_font(e)
-    e.bg_color = BG_COLOR_DEFAULT
-    // TODO: load input file
-    strings.builder_init(&e.file_contents)
 }
 
 editor_update_font :: proc(e: ^Editor) {
@@ -145,17 +177,17 @@ editor_update_font :: proc(e: ^Editor) {
 
 main :: proc() {
     e := Editor {}
-    fmt.println("Ur mom")
 
-    rl.SetConfigFlags(rl.ConfigFlags {.WINDOW_RESIZABLE, .WINDOW_UNDECORATED})
+    rl.SetConfigFlags(rl.ConfigFlags {.WINDOW_RESIZABLE, .WINDOW_UNDECORATED, .WINDOW_TRANSPARENT})
     rl.InitWindow(800, 600, "Malware")
     rl.SetTargetFPS(60)
     defer rl.CloseWindow()
 
-    init(&e)
+    editor_init(&e)
 
     for !rl.WindowShouldClose() {
-        process_input(&e)
-        render(&e)
+        free_all(context.temp_allocator)
+        editor_process_input(&e)
+        editor_render(&e)
     }
 }
