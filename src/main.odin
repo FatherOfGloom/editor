@@ -21,8 +21,8 @@ buffer_append :: #force_inline proc(buffer: ^Buffer($T, $N), #no_broadcast value
 
 buffer_append_many :: #force_inline proc(buffer: ^Buffer($T, $N), #no_broadcast values: ..T, loc := #caller_location) {
     assert(buffer.len + len(values) <= len(buffer.items), loc = loc)
-    for val in values {
-        buffer.items[buffer.len] = val
+    for value in values {
+        buffer.items[buffer.len] = value
         buffer.len += 1
     }
 }
@@ -48,10 +48,11 @@ MAX_UNICODE :: 0x10FFFF
 FONT_SIZE_DEFAULT :: 32
 BG_COLOR_DEFAULT :: rl.Color { 20, 20, 20, 255 }
 FONT_FILE_PATH_DEFAULT :: "res/NotoSansTC-Regular.ttf"
+X_SPACING_DEFAULT :: 0.0
+Y_SPACING_DEFAULT :: 2.0
 
 Editor :: struct {
     input_utf8: Buffer(u8, 16),
-    rune_packing_buf: Buffer(u8, 4),
     loaded_codepoint_bits: bit_array.Bit_Array,
     loaded_codepoints: [dynamic]rune,
     file_contents: strings.Builder,
@@ -62,11 +63,15 @@ Editor :: struct {
     font_file_path: cstring,
     font_size: i32,
     bg_color: rl.Color,
+    line_count: int,
+    x_spacing: f32,
+    y_spacing: f32,
 }
 
 editor_insert_utf8_bytes :: proc(e: ^Editor, utf8_bytes: []u8) {
     strings.write_bytes(&e.file_contents, utf8_bytes) 
     e.visible_text = strings.to_string(e.file_contents)
+    e.cursor += u64(len(utf8_bytes))
 }
 
 editor_insert_rune :: proc(e: ^Editor, r: rune) {
@@ -84,6 +89,14 @@ insert :: proc {
     editor_insert_string,
 }
 
+editor_backspace :: proc(e: ^Editor) {
+    if len(e.file_contents.buf) == 0 do return
+    r, w := strings.pop_rune(&e.file_contents)
+    if r == '\n' do e.line_count -= 1
+    e.visible_text = strings.to_string(e.file_contents)
+    e.cursor -= u64(w)
+}
+
 editor_process_pressed_codepoint :: proc(e: ^Editor, codepoint: rune) {
     if codepoint < 0 || codepoint > MAX_UNICODE do return
     if bit_array.get(&e.loaded_codepoint_bits, int(codepoint)) do return
@@ -92,6 +105,49 @@ editor_process_pressed_codepoint :: proc(e: ^Editor, codepoint: rune) {
     bit_array.set(&e.loaded_codepoint_bits, int(codepoint))
     append(&e.loaded_codepoints, codepoint)
     e.need_update_font = true
+}
+
+KEY_REPEAT_DELAY : f32 : 0.5
+KEY_REPEAT_INTERVAL : f32 : 0.02
+
+input_key_default :: proc "contextless" (key: rl.KeyboardKey, repeat_delay: f32 = KEY_REPEAT_DELAY, repeat_interval: f32 = KEY_REPEAT_INTERVAL) -> InputKey {
+    return InputKey { key = key, repeat_delay = repeat_delay, repeat_interval = repeat_interval }
+}
+
+input_key :: proc { input_key_default }
+
+BACKSPACE : InputKey = input_key(rl.KeyboardKey.BACKSPACE)
+ENTER : InputKey = input_key(rl.KeyboardKey.ENTER)
+
+InputKey :: struct {
+    key: rl.KeyboardKey,
+    timer: f32,
+    pressed: bool,
+    repeat_delay: f32,
+    repeat_interval: f32,
+}
+
+is_key_pressed_delayed :: proc(k: ^InputKey) -> bool {
+    if rl.IsKeyPressed(k.key) {
+        k.timer = 0.0
+        k.pressed = false
+        return true
+    }
+
+    if rl.IsKeyDown(k.key) {
+        k.timer += rl.GetFrameTime()
+        delay := k.pressed ? k.repeat_interval : k.repeat_delay
+        if k.timer > delay {
+            k.timer = 0.0
+            k.pressed = true
+            return true
+        }
+    } else {
+        k.timer = 0.0
+        k.pressed = false
+    }
+
+    return false
 }
 
 editor_dequeue_pressed_chars :: proc(e: ^Editor) {
@@ -116,8 +172,13 @@ editor_dequeue_pressed_chars :: proc(e: ^Editor) {
         insert(e, as_slice(&e.input_utf8))
     }
 
-    if rl.IsKeyPressed(rl.KeyboardKey.ENTER) {
+    if is_key_pressed_delayed(&BACKSPACE) {
+        editor_backspace(e)
+    }
+
+    if is_key_pressed_delayed(&ENTER) {
         insert(e, '\n')
+        e.line_count += 1
     }
 
     if rl.IsKeyPressed(rl.KeyboardKey.V) && rl.IsKeyDown(rl.KeyboardKey.LEFT_CONTROL) {
@@ -131,9 +192,73 @@ editor_process_input :: #force_inline proc(e: ^Editor) {
     editor_dequeue_pressed_chars(e)
 
     if e.need_update_font {
-        editor_update_font(e)
+        editor_reload_font(e)
         e.need_update_font = false
     }
+}
+
+measure_text_ex :: proc(font: rl.Font, text: string, fontSize: f32, x_spacing: f32, y_spacing: f32) -> [2]f32 {
+    textSize := [2]f32{0, 0}
+
+    if font.texture.id == 0 do return textSize
+
+    tempByteCounter := 0
+    byteCounter := 0
+    textWidth: f32 = 0.0
+    tempTextWidth: f32 = 0.0
+
+    textHeight := fontSize;
+    scaleFactor := fontSize/f32(font.baseSize)
+
+    letter: rune = 0
+    index: i32 = 0
+
+    text_bytes := raw_data(text)
+
+    for i : i32 = 0; i < i32(len(text)); {
+        byteCounter += 1
+
+        codepointByteCount: i32 = 0
+        letter = rl.GetCodepointNext(cstring(&text_bytes[i]), &codepointByteCount)
+        index = rl.GetGlyphIndex(font, letter)
+
+        i += codepointByteCount
+
+        if (letter != '\n') {
+            if font.glyphs[index].advanceX > 0 { textWidth += cast(f32)font.glyphs[index].advanceX }
+            else { textWidth += (font.recs[index].width + cast(f32)font.glyphs[index].offsetX) }
+        } else {
+            if tempTextWidth < textWidth { tempTextWidth = textWidth }
+            byteCounter = 0
+            textWidth = 0
+
+            textHeight += (fontSize + y_spacing)
+        }
+
+        if tempByteCounter < byteCounter { tempByteCounter = byteCounter }
+    }
+
+    if tempTextWidth < textWidth { tempTextWidth = textWidth }
+
+    textSize.x = tempTextWidth*scaleFactor + (f32)(tempByteCounter - 1)*x_spacing;
+    textSize.y = textHeight;
+
+    return textSize;
+}
+
+editor_render_cursor :: #force_inline proc(e: ^Editor) {
+    // TODO: track nearest newline positions in editor_process_input to avoid scanning every frame
+    prev_nl := strings.last_index(e.visible_text[:e.cursor], "\n")
+    next_nl := strings.index_rune(e.visible_text[e.cursor:], '\n')
+    if next_nl == -1 {
+        next_nl = len(e.visible_text)
+    }
+    if prev_nl == -1 {
+        prev_nl = 0
+    }
+    cursor_pos := measure_text_ex(e.font, string(e.visible_text[prev_nl:next_nl]), f32(e.font_size), e.x_spacing, e.y_spacing)
+    cursor_pos.y = f32(e.line_count) * (f32(e.font_size) + e.y_spacing)
+    rl.DrawLine(i32(cursor_pos.x) + 2, i32(cursor_pos.y), i32(cursor_pos.x) + 2, i32(cursor_pos.y + cast(f32)e.font_size), rl.WHITE)
 }
 
 editor_render :: #force_inline proc(e: ^Editor) {
@@ -141,6 +266,7 @@ editor_render :: #force_inline proc(e: ^Editor) {
     rl.ClearBackground(e.bg_color)
     // TODO: eliminate cloning and rewrite DrawTextEx to stop depending on '\0' terminator
     rl.DrawTextEx(e.font, strings.clone_to_cstring(e.visible_text, context.temp_allocator), rl.Vector2{0, 0}, f32(e.font_size), 0, rl.WHITE)
+    editor_render_cursor(e)
     rl.EndDrawing()
 } 
 
@@ -159,10 +285,12 @@ editor_init :: proc(e: ^Editor) {
     e.bg_color = BG_COLOR_DEFAULT
     e.font_file_path = FONT_FILE_PATH_DEFAULT
     e.font_size = FONT_SIZE_DEFAULT
-    editor_update_font(e)
+    e.x_spacing = X_SPACING_DEFAULT
+    e.y_spacing = Y_SPACING_DEFAULT
+    editor_reload_font(e)
 }
 
-editor_update_font :: proc(e: ^Editor) {
+editor_reload_font :: proc(e: ^Editor) {
     if e.font.texture.id != 0 {
         rl.UnloadFont(e.font)
     }
@@ -178,7 +306,7 @@ editor_update_font :: proc(e: ^Editor) {
 main :: proc() {
     e := Editor {}
 
-    rl.SetConfigFlags(rl.ConfigFlags {.WINDOW_RESIZABLE, .WINDOW_UNDECORATED, .WINDOW_TRANSPARENT})
+    rl.SetConfigFlags(rl.ConfigFlags {.WINDOW_RESIZABLE, .WINDOW_TRANSPARENT})
     rl.InitWindow(800, 600, "Malware")
     rl.SetTargetFPS(60)
     defer rl.CloseWindow()
