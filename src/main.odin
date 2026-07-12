@@ -69,7 +69,15 @@ Editor :: struct {
 }
 
 editor_insert_utf8_bytes :: proc(e: ^Editor, utf8_bytes: []u8) {
-    strings.write_bytes(&e.file_contents, utf8_bytes) 
+    if len(utf8_bytes) == 0 do return
+    old_len := len(e.file_contents.buf)
+    new_len := old_len + len(utf8_bytes)
+
+    resize(&e.file_contents.buf, new_len)
+
+    copy(e.file_contents.buf[int(e.cursor) + len(utf8_bytes):], e.file_contents.buf[e.cursor:old_len])
+    copy(e.file_contents.buf[e.cursor:int(e.cursor) + len(utf8_bytes)], utf8_bytes)
+
     e.visible_text = strings.to_string(e.file_contents)
     e.cursor += u64(len(utf8_bytes))
 }
@@ -91,17 +99,19 @@ insert :: proc {
 
 editor_backspace :: proc(e: ^Editor) {
     if len(e.file_contents.buf) == 0 do return
-    r, w := strings.pop_rune(&e.file_contents)
+    if e.cursor == 0 do return
+    r, w := utf8.decode_last_rune(e.file_contents.buf[:e.cursor])
+    if w == 0 || e.cursor < u64(w) do return
+    copy(e.file_contents.buf[int(e.cursor) - w:], e.file_contents.buf[e.cursor:])
+    resize(&e.file_contents.buf, len(e.file_contents.buf) - w)
     if r == '\n' do e.line_count -= 1
     e.visible_text = strings.to_string(e.file_contents)
     e.cursor -= u64(w)
 }
 
-editor_process_pressed_codepoint :: proc(e: ^Editor, codepoint: rune) {
+editor_process_codepoint :: proc(e: ^Editor, codepoint: rune) {
     if codepoint < 0 || codepoint > MAX_UNICODE do return
     if bit_array.get(&e.loaded_codepoint_bits, int(codepoint)) do return
-
-    // TODO: maybe batch load new codepoint ranges
     bit_array.set(&e.loaded_codepoint_bits, int(codepoint))
     append(&e.loaded_codepoints, codepoint)
     e.need_update_font = true
@@ -118,6 +128,8 @@ input_key :: proc { input_key_default }
 
 BACKSPACE : InputKey = input_key(rl.KeyboardKey.BACKSPACE)
 ENTER : InputKey = input_key(rl.KeyboardKey.ENTER)
+ARROW_LEFT : InputKey = input_key(rl.KeyboardKey.LEFT)
+ARROW_RIGHT : InputKey = input_key(rl.KeyboardKey.RIGHT)
 
 InputKey :: struct {
     key: rl.KeyboardKey,
@@ -150,6 +162,20 @@ is_key_pressed_delayed :: proc(k: ^InputKey) -> bool {
     return false
 }
 
+editor_move_cursor_left :: proc(e: ^Editor) {
+    if e.cursor == 0 do return
+    r, w := utf8.decode_last_rune_in_string(e.visible_text[:e.cursor])
+    if r == '\n' do e.line_count -= 1
+    e.cursor -= u64(w)
+}
+
+editor_move_cursor_right :: proc(e: ^Editor) {
+    if e.cursor >= u64(len(e.visible_text)) do return
+    r, w := utf8.decode_rune_in_string(e.visible_text[e.cursor:])
+    if r == '\n' do e.line_count += 1
+    e.cursor += u64(w)
+}
+
 editor_dequeue_pressed_chars :: proc(e: ^Editor) {
     reset(&e.input_utf8)
 
@@ -158,7 +184,7 @@ editor_dequeue_pressed_chars :: proc(e: ^Editor) {
 
         if u32_codepoint <= 0 { break }
 
-        editor_process_pressed_codepoint(e, u32_codepoint)
+        editor_process_codepoint(e, u32_codepoint)
 
         utf8_size: c.int = 0
         utf8_codepoint := rl.CodepointToUTF8(u32_codepoint, &utf8_size)
@@ -180,11 +206,29 @@ editor_dequeue_pressed_chars :: proc(e: ^Editor) {
         insert(e, '\n')
         e.line_count += 1
     }
+    
+    if rl.IsKeyPressed(rl.KeyboardKey.TAB) {
+        insert(e, "    ")
+    }
 
     if rl.IsKeyPressed(rl.KeyboardKey.V) && rl.IsKeyDown(rl.KeyboardKey.LEFT_CONTROL) {
         clipboard := string(rl.GetClipboardText())
+
+        for r in clipboard {
+            editor_process_codepoint(e, r)
+            if r == '\n' do e.line_count += 1
+        }
+
         fmt.printfln("inserting clipboard '%s'", clipboard)
         insert(e, clipboard)
+    }
+
+    if is_key_pressed_delayed(&ARROW_LEFT) {
+        editor_move_cursor_left(e)
+    }
+
+    if is_key_pressed_delayed(&ARROW_RIGHT) {
+        editor_move_cursor_right(e)
     }
 }
 
@@ -249,14 +293,12 @@ measure_text_ex :: proc(font: rl.Font, text: string, fontSize: f32, x_spacing: f
 editor_render_cursor :: #force_inline proc(e: ^Editor) {
     // TODO: track nearest newline positions in editor_process_input to avoid scanning every frame
     prev_nl := strings.last_index(e.visible_text[:e.cursor], "\n")
-    next_nl := strings.index_rune(e.visible_text[e.cursor:], '\n')
-    if next_nl == -1 {
-        next_nl = len(e.visible_text)
-    }
+
     if prev_nl == -1 {
         prev_nl = 0
     }
-    cursor_pos := measure_text_ex(e.font, string(e.visible_text[prev_nl:next_nl]), f32(e.font_size), e.x_spacing, e.y_spacing)
+
+    cursor_pos := measure_text_ex(e.font, string(e.visible_text[prev_nl:e.cursor]), f32(e.font_size), e.x_spacing, e.y_spacing)
     cursor_pos.y = f32(e.line_count) * (f32(e.font_size) + e.y_spacing)
     rl.DrawLine(i32(cursor_pos.x) + 2, i32(cursor_pos.y), i32(cursor_pos.x) + 2, i32(cursor_pos.y + cast(f32)e.font_size), rl.WHITE)
 }
